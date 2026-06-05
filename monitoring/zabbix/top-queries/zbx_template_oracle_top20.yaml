@@ -1,0 +1,458 @@
+# =============================================================================
+# Zabbix 6.0+ template: F88 DWH Oracle Top 20 Resource-Intensive Queries
+# Format: YAML import (Zabbix UI -> Configuration -> Templates -> Import)
+# =============================================================================
+# Macros tuỳ chỉnh khi gán template vào host:
+#   {$F88.TOP20.WARN.SESSIONS}    : default 5  -> top1 distinct_sessions warn
+#   {$F88.TOP20.HIGH.SESSIONS}    : default 10 -> top1 distinct_sessions high
+#   {$F88.TOP20.CRIT.DBTIME}      : default 3600 -> top1 db_time_sec/h critical
+#   {$F88.TOP20.WARN.CURSORPIN}   : default 50 -> cursor: pin S samples warn
+#   {$F88.TOP20.WARN.HARDPARSE}   : default 10 -> số signature có >5 SQL_ID
+# =============================================================================
+# Schema notes (Zabbix 6.0+):
+# - triggers ở ROOT zabbix_export, KHÔNG nằm trong templates[]
+# - UUID phải là UUIDv4 (generate bằng uuid.uuid4(), KHÔNG được tự gõ)
+# - Item type Zabbix agent passive = ZABBIX_PASSIVE
+# =============================================================================
+
+zabbix_export:
+  version: '6.0'
+  date: '2026-06-04T00:00:00Z'
+
+  groups:
+    - uuid: 1573627b5b6b484f9d00f96ef2f2c789
+      name: 'Templates/Databases'
+
+  templates:
+    - uuid: 83faeee6963d46db98624d0d6fbc96f7
+      template: 'F88 DWH Oracle Top 20 Queries'
+      name: 'F88 DWH Oracle Top 20 Resource-Intensive Queries'
+      description: |
+        Theo dõi top 20 SQL nặng nhất trong cửa sổ trượt 1h dựa trên V$ACTIVE_SESSION_HISTORY.
+        Yêu cầu: ZABBIX_MON có SELECT V$ASH + SELECT_CATALOG_ROLE + SELECT DBA_USERS.
+        Cần Diagnostic Pack license (control_management_pack_access = DIAGNOSTIC+TUNING).
+      groups:
+        - name: 'Templates/Databases'
+      macros:
+        - macro: '{$F88.TOP20.WARN.SESSIONS}'
+          value: '5'
+          description: 'Top1 distinct_sessions >= ngưỡng -> warn'
+        - macro: '{$F88.TOP20.HIGH.SESSIONS}'
+          value: '10'
+          description: 'Top1 distinct_sessions >= ngưỡng -> high (cursor pin contention)'
+        - macro: '{$F88.TOP20.CRIT.DBTIME}'
+          value: '3600'
+          description: 'Top1 db_time_sec/h >= ngưỡng -> critical'
+        - macro: '{$F88.TOP20.WARN.CURSORPIN}'
+          value: '50'
+          description: 'Samples cursor: pin S wait on X / 1h >= ngưỡng -> warn'
+        - macro: '{$F88.TOP20.WARN.HARDPARSE}'
+          value: '10'
+          description: 'Số force_matching_signature có >5 SQL_ID -> warn (thiếu bind)'
+
+      items:
+        # ---------------------------------------------------------------------
+        # Aggregate metrics - master item, parse JSON ra 8 dependent items
+        # ---------------------------------------------------------------------
+        - uuid: 2fb9c02e33134fd38e2a45538a73a997
+          name: 'Oracle Top20: aggregate JSON'
+          key: 'oracle.top20.aggregate'
+          type: ZABBIX_PASSIVE
+          delay: 1m
+          history: 1h
+          trends: '0'
+          value_type: TEXT
+          description: 'Master JSON aggregate metrics (1 row -> object)'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  // wrapper trả về JSON array [{...}], lấy phần tử đầu
+                  if (!value || value.length === 0)
+                    throw 'Empty output from agent (check run_query.py credentials/connectivity)';
+                  var arr;
+                  try { arr = JSON.parse(value); }
+                  catch (e) { throw 'Not JSON: ' + value.substring(0, 200); }
+                  if (!Array.isArray(arr))
+                    throw 'Expected JSON array, got: ' + typeof arr;
+                  if (arr.length === 0)
+                    throw 'Query returned 0 rows (V$ASH window empty? check ZABBIX_MON quyền SELECT V_$ACTIVE_SESSION_HISTORY)';
+                  return JSON.stringify(arr[0]);
+
+        - uuid: 38410d032527473c9ac9323d0fbbaeae
+          name: 'Oracle Top20: total DB time (1h)'
+          key: 'oracle.top20.aggregate.total_db_time'
+          type: DEPENDENT
+          master_item:
+            key: 'oracle.top20.aggregate'
+          value_type: FLOAT
+          units: s
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.total_db_time_sec_1h'
+
+        - uuid: 7274787fcf204161926560b9cccb1157
+          name: 'Oracle Top20: top1 SQL_ID'
+          key: 'oracle.top20.aggregate.top1_sql_id'
+          type: DEPENDENT
+          master_item:
+            key: 'oracle.top20.aggregate'
+          value_type: CHAR
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.top1_sql_id'
+
+        - uuid: 34aee16c76af46f5866a53ae4af636b8
+          name: 'Oracle Top20: top1 username'
+          key: 'oracle.top20.aggregate.top1_username'
+          type: DEPENDENT
+          master_item:
+            key: 'oracle.top20.aggregate'
+          value_type: CHAR
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.top1_username'
+
+        - uuid: 14d13eebade94bd6b503f29fb6c8a29e
+          name: 'Oracle Top20: top1 DB time (s/1h)'
+          key: 'oracle.top20.aggregate.top1_db_time'
+          type: DEPENDENT
+          master_item:
+            key: 'oracle.top20.aggregate'
+          value_type: FLOAT
+          units: s
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.top1_db_time_sec'
+
+        - uuid: 8eaee7ec586144f4b3b2b38cde850e21
+          name: 'Oracle Top20: top1 distinct sessions'
+          key: 'oracle.top20.aggregate.top1_sessions'
+          type: DEPENDENT
+          master_item:
+            key: 'oracle.top20.aggregate'
+          value_type: UNSIGNED
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.top1_distinct_sessions'
+
+        - uuid: 833ec31d2ea3453e95bcd33cfc2fe1f2
+          name: 'Oracle Top20: cursor pin S wait samples (1h)'
+          key: 'oracle.top20.aggregate.cursor_pin_wait'
+          type: DEPENDENT
+          master_item:
+            key: 'oracle.top20.aggregate'
+          value_type: UNSIGNED
+          description: 'Samples session đang đợi cursor: pin S wait on X (signal hard parse contention)'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.cursor_pin_wait_samples'
+
+        - uuid: 96ff6d61a9f548a0ac218a4d11636fa4
+          name: 'Oracle Top20: library cache lock samples (1h)'
+          key: 'oracle.top20.aggregate.library_lock'
+          type: DEPENDENT
+          master_item:
+            key: 'oracle.top20.aggregate'
+          value_type: UNSIGNED
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.library_lock_samples'
+
+        - uuid: 181d13d6b4de492194c10465ba94682c
+          name: 'Oracle Top20: hard-parse signatures (>5 variants)'
+          key: 'oracle.top20.aggregate.hard_parse_count'
+          type: DEPENDENT
+          master_item:
+            key: 'oracle.top20.aggregate'
+          value_type: UNSIGNED
+          description: 'Số force_matching_signature có >5 SQL_ID -> proxy thiếu bind variable'
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - '$.hard_parse_signature_count'
+
+        # ---------------------------------------------------------------------
+        # Raw top 20 - master item cho LLD + dependent prototypes
+        # ---------------------------------------------------------------------
+        - uuid: a6b0f2a942a5440e96cfb3fc1749e160
+          name: 'Oracle Top20: raw JSON'
+          key: 'oracle.top20.raw'
+          type: ZABBIX_PASSIVE
+          delay: 1m
+          history: 1h
+          trends: '0'
+          value_type: TEXT
+          description: 'Mảng JSON 20 phần tử - master cho dependent items + LLD'
+
+        # ---------------------------------------------------------------------
+        # Pre-formatted text table - dùng cho Item value widget trong dashboard
+        # ---------------------------------------------------------------------
+        - uuid: 8cdfae8df5e1442fa28e319cdaac7516
+          name: 'Oracle Top20: text table (for dashboard)'
+          key: 'oracle.top20.text_table'
+          type: DEPENDENT
+          master_item:
+            key: 'oracle.top20.raw'
+          value_type: TEXT
+          history: 1h
+          trends: '0'
+          description: 'Top 20 SQL formatted thành bảng text - hiển thị bằng "Item value" widget với "Show value as text"'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  // Format 20 row JSON thành text table monospace
+                  var arr = JSON.parse(value);
+                  if (!Array.isArray(arr) || arr.length === 0) return '(no data)';
+                  var pad = function(s, n, right) {
+                    s = String(s == null ? '' : s);
+                    if (s.length >= n) return s.substring(0, n - 1) + '..';
+                    var p = new Array(n - s.length + 1).join(' ');
+                    return right ? p + s : s + p;
+                  };
+                  var lines = [];
+                  lines.push(pad('#', 3) + pad('SQL_ID', 15) + pad('USER', 18) + pad('DB_TIME', 9, true) + ' ' + pad('SESS', 5, true) + ' ' + pad('EVENT', 32) + 'SQL');
+                  lines.push(new Array(120).join('-'));
+                  for (var i = 0; i < arr.length; i++) {
+                    var r = arr[i];
+                    var sqlText = r.sql_text || r.sql_text_preview || '';
+                    lines.push(
+                      pad(r.rank, 3) +
+                      pad(r.sql_id, 15) +
+                      pad(r.username, 18) +
+                      pad(r.db_time_sec + 's', 9, true) + ' ' +
+                      pad(r.distinct_sessions, 5, true) + ' ' +
+                      pad(r.top_event, 32) +
+                      String(sqlText).substring(0, 60)
+                    );
+                  }
+                  return lines.join('\n');
+
+        # ---------------------------------------------------------------------
+        # Top 10 user-query - hiển thị tập trung vào ai chạy SQL nào
+        # ---------------------------------------------------------------------
+        - uuid: 132668f87b804fecaee7dfe21839f8df
+          name: 'Oracle Top10: text table user-query (for dashboard)'
+          key: 'oracle.top20.text_top10'
+          type: DEPENDENT
+          master_item:
+            key: 'oracle.top20.raw'
+          value_type: TEXT
+          history: 1h
+          trends: '0'
+          description: 'Top 10 query với user format text table: rank | user | sql_id | DBtime | sessions | SQL preview'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  // Format top 10 SQL JSON thành text table user-focused
+                  var arr = JSON.parse(value);
+                  if (!Array.isArray(arr) || arr.length === 0) return '(no data)';
+                  var pad = function(s, n, right) {
+                    s = String(s == null ? '' : s);
+                    if (s.length >= n) return s.substring(0, n - 1) + '..';
+                    var p = new Array(n - s.length + 1).join(' ');
+                    return right ? p + s : s + p;
+                  };
+                  var lines = [];
+                  lines.push(pad('#', 3) + pad('USER', 18) + pad('SQL_ID', 15) + pad('DB_TIME', 9, true) + ' ' + pad('SESS', 5, true) + ' ' + 'SQL TEXT (preview)');
+                  lines.push(new Array(120).join('-'));
+                  var limit = Math.min(arr.length, 10);
+                  for (var i = 0; i < limit; i++) {
+                    var r = arr[i];
+                    var sqlText = r.sql_text || r.sql_text_preview || '';
+                    lines.push(
+                      pad(r.rank, 3) +
+                      pad(r.username, 18) +
+                      pad(r.sql_id, 15) +
+                      pad(r.db_time_sec + 's', 9, true) + ' ' +
+                      pad(r.distinct_sessions, 5, true) + ' ' +
+                      String(sqlText).substring(0, 70)
+                    );
+                  }
+                  return lines.join('\n');
+
+      discovery_rules:
+        - uuid: 3388e132b0514065b6595a12605baee3
+          name: 'Top 20 rank discovery'
+          key: 'oracle.top20.discovery'
+          type: ZABBIX_PASSIVE
+          delay: 1h
+          lifetime: 1d
+          description: 'Discovery cố định 20 rank (1..20). Mỗi rank tạo 10 item prototype.'
+
+          item_prototypes:
+            - uuid: bfb0d669007e4dcf8d15766e55dc20bb
+              name: 'Top20[{#RANK}]: SQL_ID'
+              key: 'oracle.top20.rank.sql_id[{#RANK}]'
+              type: DEPENDENT
+              master_item:
+                key: 'oracle.top20.raw'
+              value_type: CHAR
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.rank=={#RANK})].sql_id.first()'
+
+            - uuid: 378edf0ce316423da2c47ffc0f8138be
+              name: 'Top20[{#RANK}]: username'
+              key: 'oracle.top20.rank.username[{#RANK}]'
+              type: DEPENDENT
+              master_item:
+                key: 'oracle.top20.raw'
+              value_type: CHAR
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.rank=={#RANK})].username.first()'
+
+            - uuid: 9553e552501a40878fcd61a5d589a3e8
+              name: 'Top20[{#RANK}]: machine'
+              key: 'oracle.top20.rank.machine[{#RANK}]'
+              type: DEPENDENT
+              master_item:
+                key: 'oracle.top20.raw'
+              value_type: CHAR
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.rank=={#RANK})].top_machine.first()'
+
+            - uuid: c4a57a33fe5b4448910e7aa1835a5257
+              name: 'Top20[{#RANK}]: DB time (s/1h)'
+              key: 'oracle.top20.rank.db_time[{#RANK}]'
+              type: DEPENDENT
+              master_item:
+                key: 'oracle.top20.raw'
+              value_type: FLOAT
+              units: s
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.rank=={#RANK})].db_time_sec.first()'
+
+            - uuid: f352c2fcb893413a826e90890e601a0a
+              name: 'Top20[{#RANK}]: CPU (s/1h)'
+              key: 'oracle.top20.rank.cpu_sec[{#RANK}]'
+              type: DEPENDENT
+              master_item:
+                key: 'oracle.top20.raw'
+              value_type: FLOAT
+              units: s
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.rank=={#RANK})].cpu_sec.first()'
+
+            - uuid: 5ef8b828280247f6bbba2bcd587cfd21
+              name: 'Top20[{#RANK}]: Wait (s/1h)'
+              key: 'oracle.top20.rank.wait_sec[{#RANK}]'
+              type: DEPENDENT
+              master_item:
+                key: 'oracle.top20.raw'
+              value_type: FLOAT
+              units: s
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.rank=={#RANK})].wait_sec.first()'
+
+            - uuid: 40c4fd7457ba429e915ab1b893234a73
+              name: 'Top20[{#RANK}]: distinct sessions'
+              key: 'oracle.top20.rank.sessions[{#RANK}]'
+              type: DEPENDENT
+              master_item:
+                key: 'oracle.top20.raw'
+              value_type: UNSIGNED
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.rank=={#RANK})].distinct_sessions.first()'
+
+            - uuid: 9244384eec96458db70672606621fc42
+              name: 'Top20[{#RANK}]: top wait event'
+              key: 'oracle.top20.rank.top_event[{#RANK}]'
+              type: DEPENDENT
+              master_item:
+                key: 'oracle.top20.raw'
+              value_type: CHAR
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.rank=={#RANK})].top_event.first()'
+
+            - uuid: 0503f23fa561403bb212f72bf47b0928
+              name: 'Top20[{#RANK}]: plan count'
+              key: 'oracle.top20.rank.plan_count[{#RANK}]'
+              type: DEPENDENT
+              master_item:
+                key: 'oracle.top20.raw'
+              value_type: UNSIGNED
+              description: 'Số plan_hash khác nhau -> >1 nghĩa optimizer flip plan'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.rank=={#RANK})].plan_count.first()'
+
+            - uuid: c9183002ce354a8786b3e79dd671bf41
+              name: 'Top20[{#RANK}]: SQL text preview'
+              key: 'oracle.top20.rank.sql_text[{#RANK}]'
+              type: DEPENDENT
+              master_item:
+                key: 'oracle.top20.raw'
+              value_type: CHAR
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$[?(@.rank=={#RANK})].sql_text.first()'
+
+  # ===========================================================================
+  # Triggers - phải đặt ở root level (không nằm trong templates[])
+  # ===========================================================================
+  triggers:
+    - uuid: c009ceb826cf400a8c11cd48419fd223
+      name: 'Oracle: Top1 SQL chiếm >={$F88.TOP20.HIGH.SESSIONS} session đồng thời (cursor contention)'
+      expression: 'last(/F88 DWH Oracle Top 20 Queries/oracle.top20.aggregate.top1_sessions)>={$F88.TOP20.HIGH.SESSIONS}'
+      priority: HIGH
+      description: |
+        Top1 SQL có >={$F88.TOP20.HIGH.SESSIONS} session cùng kẹt - dấu hiệu
+        cursor: pin S contention hoặc library cache lock contention.
+        Xem top1_sql_id và top1_username để liên hệ user.
+
+    - uuid: 23e671f197ee414cb9c40370dd4517b1
+      name: 'Oracle: Top1 SQL chiếm >={$F88.TOP20.WARN.SESSIONS} session đồng thời'
+      expression: 'last(/F88 DWH Oracle Top 20 Queries/oracle.top20.aggregate.top1_sessions)>={$F88.TOP20.WARN.SESSIONS} and last(/F88 DWH Oracle Top 20 Queries/oracle.top20.aggregate.top1_sessions)<{$F88.TOP20.HIGH.SESSIONS}'
+      priority: WARNING
+      description: 'Top1 SQL có >={$F88.TOP20.WARN.SESSIONS} session cùng chạy.'
+
+    - uuid: 8cefc9790dd242078d7ee46d8d59a805
+      name: 'Oracle: Top1 SQL DB time >{$F88.TOP20.CRIT.DBTIME}s/1h'
+      expression: 'last(/F88 DWH Oracle Top 20 Queries/oracle.top20.aggregate.top1_db_time)>{$F88.TOP20.CRIT.DBTIME}'
+      priority: HIGH
+      description: |
+        Top1 SQL chiếm hơn {$F88.TOP20.CRIT.DBTIME}s DB time trong 1h gần nhất.
+        Mặc định 3600s = ~1 CPU bị 1 query chiếm trọn.
+
+    - uuid: 54c39943f3e34c78b683834c4d80fce7
+      name: 'Oracle: cursor: pin S wait on X bùng phát (>{$F88.TOP20.WARN.CURSORPIN}/1h)'
+      expression: 'last(/F88 DWH Oracle Top 20 Queries/oracle.top20.aggregate.cursor_pin_wait)>{$F88.TOP20.WARN.CURSORPIN}'
+      priority: WARNING
+      description: |
+        cursor: pin S wait on X samples vượt ngưỡng - shared pool đang contention nặng.
+        Thường do nhiều session cùng compile/recompile cùng SQL hoặc thiếu bind.
+
+    - uuid: b1d9c3a6efe540f5a40e15575ff393e8
+      name: 'Oracle: nhiều force_matching_signature có >5 SQL_ID - thiếu bind variable'
+      expression: 'last(/F88 DWH Oracle Top 20 Queries/oracle.top20.aggregate.hard_parse_count)>{$F88.TOP20.WARN.HARDPARSE}'
+      priority: INFO
+      description: |
+        Có >{$F88.TOP20.WARN.HARDPARSE} signature SQL có nhiều biến thể SQL_ID khác nhau
+        -> ứng dụng không dùng bind variable, gây hard parse + shared pool fragmentation.
